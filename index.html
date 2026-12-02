@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hide and Seek</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  html,body{margin:0;height:100%;font-family:sans-serif}
+  #map{position:absolute;top:0;bottom:0;left:0;right:0}
+  #panel{position:absolute;z-index:1000;top:8px;left:8px;right:8px;background:#fffd;padding:8px;border-radius:8px}
+  button,input,select{font-size:16px;margin:2px;padding:6px}
+  #warn{display:none;background:#d33;color:#fff;padding:6px;border-radius:6px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <div id="join">
+    <input id="name" placeholder="Your name">
+    <input id="room" placeholder="Room code">
+    <button id="joinBtn">Join / Create</button>
+  </div>
+  <div id="host" style="display:none">
+    Seekers: <select id="seekerCount"></select>
+    <button id="drawBtn">Draw border</button>
+    <button id="startBtn">Start game</button>
+  </div>
+  <div id="status"></div>
+  <div id="warn">You are outside the border!</div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+<script>
+const firebaseConfig = {
+  apiKey: "AIzaSyBScPNJTXrs50-KAabUfccxDwNjFJVA6Qg",
+  authDomain: "hide--and--seek.firebaseapp.com",
+  databaseURL: "https://hide--and--seek-default-rtdb.firebaseio.com",
+  projectId: "hide--and--seek",
+  storageBucket: "hide--and--seek.firebasestorage.app",
+  messagingSenderId: "1055743173757",
+  appId: "1:1055743173757:web:63b5550bd72c0eff6d7d14"
+};
+firebase.initializeApp(firebaseConfig);
+const db = firebase.database();
+
+const REVEAL_EVERY_MS = 60000;
+const REVEAL_LENGTH_MS = 10000;
+
+let map = L.map('map').setView([60.17, 24.94], 15);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'OpenStreetMap'}).addTo(map);
+
+let me = {id:Math.random().toString(36).slice(2,8), name:'', role:'hider'};
+let roomRef, isHost=false, borderPts=[], borderPoly=null, drawing=false;
+let markers={}, players={}, game={}, lastPos=null, audioCtx=null, centered=false;
+
+const sel=document.getElementById('seekerCount');
+for(let i=1;i<=10;i++){let o=document.createElement('option');o.value=i;o.textContent=i;if(i==2)o.selected=true;sel.appendChild(o);}
+
+function beep(){
+  if(!audioCtx) return;
+  const o=audioCtx.createOscillator(), g=audioCtx.createGain();
+  o.connect(g);g.connect(audioCtx.destination);
+  o.frequency.value=880;g.gain.value=0.3;
+  o.start();o.stop(audioCtx.currentTime+0.4);
+  if(navigator.vibrate) navigator.vibrate(300);
+}
+
+function inside(pt,poly){
+  let x=pt[1],y=pt[0],c=false;
+  for(let i=0,j=poly.length-1;i<poly.length;j=i++){
+    let xi=poly[i][1],yi=poly[i][0],xj=poly[j][1],yj=poly[j][0];
+    if(((yi>y)!=(yj>y))&&(x<(xj-xi)*(y-yi)/(yj-yi)+xi)) c=!c;
+  }
+  return c;
+}
+
+document.getElementById('joinBtn').onclick=async()=>{
+  audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  me.name=document.getElementById('name').value||'Player';
+  const code=document.getElementById('room').value.trim().toUpperCase();
+  if(!code) return alert('Enter a room code');
+  roomRef=db.ref('rooms/'+code);
+  const snap=await roomRef.child('players').once('value');
+  if(snap.numChildren()>=30) return alert('Room is full (30 max)');
+  isHost=!(await roomRef.child('host').once('value')).exists();
+  if(isHost){
+    roomRef.child('host').set(me.id);
+    roomRef.child('host').onDisconnect().remove();
+    document.getElementById('host').style.display='block';
+  }
+  roomRef.child('players/'+me.id).set({name:me.name,role:'hider'});
+  roomRef.child('players/'+me.id).onDisconnect().remove();
+  document.getElementById('join').style.display='none';
+  listen();startGPS();
+};
+
+function listen(){
+  roomRef.child('players').on('value',s=>{players=s.val()||{};if(players[me.id]) me.role=players[me.id].role;render();});
+  roomRef.child('game').on('value',s=>{
+    game=s.val()||{};
+    if(game.border){borderPts=game.border;drawBorder();}
+    document.getElementById('status').textContent=game.started?('Game on. You are a '+me.role+'.'):'Waiting for host to start...';
+  });
+}
+
+function drawBorder(){
+  if(borderPoly) map.removeLayer(borderPoly);
+  if(borderPts.length>2) borderPoly=L.polygon(borderPts,{color:'red',fillOpacity:0.05}).addTo(map);
+}
+
+document.getElementById('drawBtn').onclick=()=>{
+  drawing=true;borderPts=[];
+  roomRef.child('game/border').remove();
+  document.getElementById('status').textContent='Tap the map to place border corners, then press Start.';
+};
+map.on('click',e=>{
+  if(!drawing||!isHost) return;
+  borderPts.push([e.latlng.lat,e.latlng.lng]);
+  drawBorder();
+  roomRef.child('game/border').set(borderPts);
+});
+
+document.getElementById('startBtn').onclick=async()=>{
+  drawing=false;
+  const ids=Object.keys(players).sort(()=>Math.random()-0.5);
+  const n=parseInt(sel.value);
+  const updates={};
+  ids.forEach((id,i)=>updates['players/'+id+'/role']=i<n?'seeker':'hider');
+  await roomRef.update(updates);
+  roomRef.child('game/startTime').set(Date.now());
+  roomRef.child('game/started').set(true);
+};
+
+function startGPS(){
+  navigator.geolocation.watchPosition(p=>{
+    lastPos=[p.coords.latitude,p.coords.longitude];
+    if(!centered){map.setView(lastPos,17);centered=true;}
+    roomRef.child('players/'+me.id).update({lat:lastPos[0],lng:lastPos[1]});
+    if(borderPts.length>2&&game.started){
+      const out=!inside(lastPos,borderPts);
+      document.getElementById('warn').style.display=out?'block':'none';
+      if(out) beep();
+    }
+  },err=>alert('GPS error: '+err.message),{enableHighAccuracy:true,maximumAge:2000});
+}
+
+function render(){
+  Object.values(markers).forEach(m=>map.removeLayer(m));markers={};
+  if(lastPos){markers.me=L.circleMarker(lastPos,{color:'blue',radius:8}).addTo(map);}
+  const reveal=game.started&&me.role==='seeker'&&revealNow();
+  const showAll=!game.started;
+  for(const [id,p] of Object.entries(players)){
+    if(id===me.id||p.lat==null) continue;
+    const isSeeker=p.role==='seeker';
+    if(isSeeker||reveal||showAll){
+      markers[id]=L.circleMarker([p.lat,p.lng],{color:isSeeker?'orange':'green',radius:8}).addTo(map).bindTooltip(p.name);
+    }
+  }
+}
+
+function revealNow(){
+  if(!game.startTime) return false;
+  const t=(Date.now()-game.startTime)%REVEAL_EVERY_MS;
+  return t<REVEAL_LENGTH_MS;
+}
+setInterval(render,1000);
+</script>
+</body>
+</html>
